@@ -1,9 +1,12 @@
 package org.delwy.webpgallery
 
 import android.content.ContentResolver
+import android.content.ContentUris
 import android.content.ContentValues
+import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.ImageDecoder
+import android.media.MediaScannerConnection
 import android.net.Uri
 import android.provider.MediaStore
 import androidx.exifinterface.media.ExifInterface
@@ -12,9 +15,6 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
-import android.content.Context
-import android.media.MediaScannerConnection
-import android.content.ContentUris
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 
@@ -34,7 +34,7 @@ fun needsInPlace(img: GalleryImage): Boolean =
 
 object ImageProcessor {
 
-    /** Новый файл рядом с оригиналом (DCIM/Pictures) или в Pictures/WebP Gallery */
+    /** Новый файл через MediaStore в DCIM/Pictures (рядом с оригиналом) */
     fun process(cr: ContentResolver, img: GalleryImage, opt: Options): Result {
         val bytes = cr.openInputStream(img.uri)!!.use { it.readBytes() }
         val isPng = img.mime == "image/png"
@@ -45,7 +45,6 @@ object ImageProcessor {
         var ext = origExt
         var outMime = img.mime
 
-        // Больше 300 КБ — конвертируем в WebP (EXIF при перекодировании исчезает сам)
         if (bytes.size > SIZE_LIMIT) {
             val webp = toWebp(cr, img.uri, isPng, opt)
             if (webp.size < bytes.size) {
@@ -54,19 +53,15 @@ object ImageProcessor {
                 outMime = "image/webp"
             }
         }
-        // Маленькие файлы (или если WebP вышел не меньше) — без пересжатия, только чистим метаданные
-        if (data == null) {
-            data = stripMetadata(cr, img.uri, img.mime, bytes)
-        }
+        val out: ByteArray = data ?: stripMetadata(cr, img.uri, img.mime, bytes)
 
-        // Нечего чистить и сжимать — ничего не создаём и оригинал не трогаем
-        if (outMime == img.mime && data.size == bytes.size) {
+        if (outMime == img.mime && out.size == bytes.size) {
             return Result(bytes.size.toLong(), bytes.size.toLong(), skipped = true)
         }
 
         val dir = if (!needsInPlace(img)) img.relativePath else "Pictures/WebP Gallery"
 
-        val taken = img.date // дата съёмки (или время изменения, если съёмки нет)
+        val taken = img.date
         val values = ContentValues().apply {
             put(MediaStore.Images.Media.DISPLAY_NAME, "$base.$ext")
             put(MediaStore.Images.Media.MIME_TYPE, outMime)
@@ -77,21 +72,20 @@ object ImageProcessor {
         val collection = MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
         val newUri = cr.insert(collection, values) ?: error("insert failed")
         try {
-            cr.openOutputStream(newUri)!!.use { it.write(data) }
+            cr.openOutputStream(newUri)!!.use { it.write(out) }
             setFileTime(cr, newUri, img.dateModified * 1000)
             cr.update(newUri, ContentValues().apply {
                 put(MediaStore.Images.Media.IS_PENDING, 0)
             }, null, null)
-            // Сканер мог перезаписать даты при снятии IS_PENDING — возвращаем оригинальные
             restoreDates(cr, newUri, taken, img.dateModified)
         } catch (e: Throwable) {
             cr.delete(newUri, null, null)
             throw e
         }
-        return Result(bytes.size.toLong(), data.size.toLong())
+        return Result(bytes.size.toLong(), out.size.toLong())
     }
 
-        /**
+    /**
      * Сжатие рядом с оригиналом (фото вне DCIM/Pictures). Нужен доступ «Все файлы».
      * Оригинал не трогает: его отправит в корзину GalleryViewModel.
      */
@@ -103,8 +97,8 @@ object ImageProcessor {
         val base = src.nameWithoutExtension
         var ext = src.extension.ifEmpty { if (isPng) "png" else "jpg" }
         var outMime = img.mime
-        var data: ByteArray? = null
 
+        var data: ByteArray? = null
         if (bytes.size > SIZE_LIMIT) {
             val webp = toWebp(cr, img.uri, isPng, opt)
             if (webp.size < bytes.size) {
@@ -113,24 +107,36 @@ object ImageProcessor {
                 outMime = "image/webp"
             }
         }
-        if (data == null) data = stripMetadata(cr, img.uri, img.mime, bytes)
-        if (outMime == img.mime && data.size == bytes.size) {
+        val out: ByteArray = data ?: stripMetadata(cr, img.uri, img.mime, bytes)
+
+        if (outMime == img.mime && out.size == bytes.size) {
             return Result(bytes.size.toLong(), bytes.size.toLong(), skipped = true)
         }
 
-        // Имя не должно совпасть с оригиналом (он ещё существует), поэтому при конфликте — (1), (2)…
+        // Оригинал ещё существует, поэтому при совпадении имени добавляем (1), (2)…
         var dst = File(src.parentFile, "$base.$ext")
         var n = 1
         while (dst.exists()) {
             dst = File(src.parentFile, "$base ($n).$ext")
             n++
         }
-        dst.writeBytes(data)
+        dst.writeBytes(out)
         dst.setLastModified(img.dateModified * 1000)
         scanFile(ctx, dst, outMime)
-        uriForPath(cr, dst.absolutePath, outMime)?.let { restoreDates(cr, it, img.date, img.dateModified) }
-        return Result(bytes.size.toLong(), data.size.toLong())
+        uriForPath(cr, dst.absolutePath)?.let { restoreDates(cr, it, img.date, img.dateModified) }
+        return Result(bytes.size.toLong(), out.size.toLong())
     }
+
+    /** Очистка метаданных прямо в файле (нужен createWriteRequest). Всё считается в памяти до записи. */
+    fun cleanInPlace(cr: ContentResolver, img: GalleryImage) {
+        val bytes = cr.openInputStream(img.uri)!!.use { it.readBytes() }
+        val clean = stripMetadata(cr, img.uri, img.mime, bytes)
+        cr.openOutputStream(img.uri, "wt")!!.use { it.write(clean) }
+        setFileTime(cr, img.uri, img.dateModified * 1000)
+        restoreDates(cr, img.uri, img.date, img.dateModified)
+    }
+
+    // ---------- Файлы и индекс MediaStore ----------
 
     private fun pathOf(cr: ContentResolver, uri: Uri): String? {
         cr.query(uri, arrayOf(MediaStore.MediaColumns.DATA), null, null, null)?.use { c ->
@@ -148,67 +154,21 @@ object ImageProcessor {
         latch.await(5, TimeUnit.SECONDS)
     }
 
-    private fun uriForPath(cr: ContentResolver, path: String, mime: String): Uri? {
+    private fun uriForPath(cr: ContentResolver, path: String): Uri? {
         val coll = MediaStore.Files.getContentUri(MediaStore.VOLUME_EXTERNAL)
-        cr.query(coll, arrayOf(MediaStore.MediaColumns._ID), "${MediaStore.MediaColumns.DATA}=?", arrayOf(path), null)
-            ?.use { c ->
-                if (c.moveToFirst()) {
-                    val base = MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL)
-                    return ContentUris.withAppendedId(base, c.getLong(0))
-                }
+        cr.query(
+            coll,
+            arrayOf(MediaStore.MediaColumns._ID),
+            "${MediaStore.MediaColumns.DATA}=?",
+            arrayOf(path),
+            null,
+        )?.use { c ->
+            if (c.moveToFirst()) {
+                val base = MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL)
+                return ContentUris.withAppendedId(base, c.getLong(0))
             }
+        }
         return null
-    }
-
-        if (bytes.size > SIZE_LIMIT) {
-            val webp = toWebp(cr, img.uri, isPng, opt)
-            if (webp.size < bytes.size) {
-                data = webp
-                ext = "webp"
-                outMime = "image/webp"
-            }
-        }
-        if (data == null) {
-            data = stripMetadata(cr, img.uri, img.mime, bytes)
-        }
-        if (outMime == img.mime && data.size == bytes.size) {
-            return Result(bytes.size.toLong(), bytes.size.toLong(), skipped = true)
-        }
-
-        // Сначала переименование (если формат меняется): при ошибке файл останется нетронутым
-        val renamed = outMime != img.mime
-        if (renamed) {
-            cr.update(img.uri, ContentValues().apply {
-                put(MediaStore.MediaColumns.DISPLAY_NAME, "$base.$ext")
-                put(MediaStore.MediaColumns.MIME_TYPE, outMime)
-            }, null, null)
-        }
-        try {
-            cr.openOutputStream(img.uri, "wt")!!.use { it.write(data) }
-        } catch (e: Throwable) {
-            if (renamed) {
-                try {
-                    cr.update(img.uri, ContentValues().apply {
-                        put(MediaStore.MediaColumns.DISPLAY_NAME, img.name)
-                        put(MediaStore.MediaColumns.MIME_TYPE, img.mime)
-                    }, null, null)
-                } catch (e2: Throwable) {
-                }
-            }
-            throw e
-        }
-        setFileTime(cr, img.uri, img.dateModified * 1000)
-        restoreDates(cr, img.uri, img.date, img.dateModified)
-        return Result(bytes.size.toLong(), data.size.toLong())
-    }
-
-    /** Очистка метаданных прямо в файле (нужен createWriteRequest). Всё считается в памяти до записи. */
-    fun cleanInPlace(cr: ContentResolver, img: GalleryImage) {
-        val bytes = cr.openInputStream(img.uri)!!.use { it.readBytes() }
-        val clean = stripMetadata(cr, img.uri, img.mime, bytes)
-        cr.openOutputStream(img.uri, "wt")!!.use { it.write(clean) }
-        setFileTime(cr, img.uri, img.dateModified * 1000)
-        restoreDates(cr, img.uri, img.date, img.dateModified)
     }
 
     // ---------- Даты ----------
