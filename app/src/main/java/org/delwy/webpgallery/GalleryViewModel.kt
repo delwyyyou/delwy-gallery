@@ -1,4 +1,4 @@
-package org.delwy.webpgallery
+package com.example.webpgallery
 
 import android.app.Application
 import android.content.ContentResolver
@@ -6,6 +6,7 @@ import android.content.ContentUris
 import android.content.IntentSender
 import android.net.Uri
 import android.os.Bundle
+import android.os.Environment
 import android.provider.MediaStore
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -15,7 +16,6 @@ import androidx.compose.runtime.setValue
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -36,7 +36,7 @@ import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
-/** Фото тяжелее этого размера (обычно 30+ Мпикс) обрабатываются по одному, чтобы не упереться в память */
+/** Фото тяжелее этого размера обрабатываются по одному, чтобы не упереться в память */
 private const val PARALLEL_MAX_BYTES = 8L * 1024 * 1024
 
 /** Фото или видео */
@@ -144,16 +144,18 @@ class GalleryViewModel(app: Application) : AndroidViewModel(app) {
 
     val showTrash: Boolean get() = tab == NavTab.TRASH
 
-    /** Корзина / восстановление / удаление навсегда — после результата вызываем onSystemResult */
+    /** Корзина / удаление навсегда — после результата вызываем onSystemResult */
     val request = MutableSharedFlow<IntentSender>(extraBufferCapacity = 1)
 
-    /** Запрос на запись в файлы (очистка EXIF, замена фото на месте) → onCleanResult */
+    /** Запрос на запись в файл (очистка EXIF) → onCleanResult */
     val cleanRequest = MutableSharedFlow<IntentSender>(extraBufferCapacity = 1)
+
+    /** Нужен доступ «Все файлы» — MainActivity открывает настройки */
+    val allFilesRequest = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
 
     private var rawImages = emptyList<GalleryImage>()
     private var rawTrash = emptyList<GalleryImage>()
     private var pendingClean: GalleryImage? = null
-    private var writeWaiter: CompletableDeferred<Boolean>? = null
 
     @Volatile
     private var cancelFlag = false
@@ -186,7 +188,7 @@ class GalleryViewModel(app: Application) : AndroidViewModel(app) {
             refreshing = true
             try {
                 reload()
-                delay(400) // чтобы индикатор не мигал слишком быстро
+                delay(400)
             } finally {
                 refreshing = false
             }
@@ -307,15 +309,7 @@ class GalleryViewModel(app: Application) : AndroidViewModel(app) {
         enqueue(Op.DELETE, selectedUris())
     }
 
-    // ---------- Запись в файлы: очистка EXIF и замена на месте ----------
-
-    /** Запрашивает разрешение на запись в пачку файлов и ждёт ответа пользователя */
-    private suspend fun requestWrite(uris: List<Uri>): Boolean {
-        val waiter = CompletableDeferred<Boolean>()
-        writeWaiter = waiter
-        cleanRequest.emit(MediaStore.createWriteRequest(cr, uris).intentSender)
-        return waiter.await()
-    }
+    // ---------- Очистка EXIF прямо в файле ----------
 
     fun requestClean(img: GalleryImage) {
         pendingClean = img
@@ -325,13 +319,6 @@ class GalleryViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun onCleanResult(ok: Boolean) {
-        // Если это ответ на запрос «замены на месте» из run() — просто передаём его туда
-        val waiter = writeWaiter
-        if (waiter != null) {
-            writeWaiter = null
-            waiter.complete(ok)
-            return
-        }
         val img = pendingClean ?: return
         pendingClean = null
         if (!ok) return
@@ -384,6 +371,12 @@ class GalleryViewModel(app: Application) : AndroidViewModel(app) {
             message = note?.let { "Нечего обрабатывать: $it" } ?: "Нет файлов для обработки"
             return
         }
+
+        val allFiles = Environment.isExternalStorageManager()
+        if (imgs.any { needsInPlace(it) } && !allFiles) {
+            viewModelScope.launch { allFilesRequest.emit(Unit) }
+        }
+
         cancelFlag = false
         val total = list.size
         progress = 0 to total
@@ -401,16 +394,6 @@ class GalleryViewModel(app: Application) : AndroidViewModel(app) {
             val retry = Collections.synchronizedList(mutableListOf<GalleryImage>())
             var canceled = false
 
-            // Фото вне DCIM/Pictures заменяем на месте (рядом с оригиналом новый файл не создать).
-            // Только если оригиналы всё равно должны уйти; иначе — копия в Pictures/WebP Gallery.
-            val inPlace = if (opt.trashOriginals) imgs.filter { needsInPlace(it) } else emptyList()
-            val inPlaceIds = inPlace.map { it.id }.toSet()
-            val granted = mutableSetOf<Long>()
-            for (chunk in inPlace.chunked(500)) {
-                if (!requestWrite(chunk.map { it.uri })) break
-                granted += chunk.map { it.id }
-            }
-
             fun bump() {
                 val d = done.incrementAndGet()
                 progress = minOf(d, total - 1) to total
@@ -423,15 +406,15 @@ class GalleryViewModel(app: Application) : AndroidViewModel(app) {
 
             suspend fun processPhoto(img: GalleryImage, retryOnOom: Boolean) {
                 if (cancelFlag) return
-                val inPlaceItem = img.id in inPlaceIds
-                if (inPlaceItem && img.id !in granted) {
+                val outside = needsInPlace(img)
+                if (outside && !allFiles) {
                     noAccess.incrementAndGet()
                     bump()
                     return
                 }
                 try {
                     val r = withContext(Dispatchers.IO) {
-                        if (inPlaceItem) ImageProcessor.processInPlace(cr, img, opt)
+                        if (outside) ImageProcessor.processBesideOriginal(app, img, opt)
                         else ImageProcessor.process(cr, img, opt)
                     }
                     if (r.skipped) {
@@ -439,15 +422,15 @@ class GalleryViewModel(app: Application) : AndroidViewModel(app) {
                     } else {
                         saved.addAndGet(r.before - r.after)
                         ok.incrementAndGet()
-                        // замена на месте: сам файл уже и есть результат, в корзину его не нужно
-                        if (!inPlaceItem) processed.add(img.uri)
+                        // оригинал уходит в корзину (если включено); для DCIM/Pictures это и есть исходный файл
+                        processed.add(img.uri)
                     }
                     bump()
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: OutOfMemoryError) {
                     if (retryOnOom) {
-                        retry.add(img) // не хватило памяти при параллельной работе — повторим по одному
+                        retry.add(img)
                     } else {
                         onError(IllegalStateException("не хватило памяти"))
                         bump()
@@ -476,7 +459,7 @@ class GalleryViewModel(app: Application) : AndroidViewModel(app) {
             }
             canceled = cancelFlag
 
-            // 3. Видео — строго по одному (VP9 и так занимает все ядра)
+            // 3. Видео — строго по одному
             if (!canceled) {
                 for ((i, img) in vids.withIndex()) {
                     if (cancelFlag) { canceled = true; break }
@@ -510,13 +493,16 @@ class GalleryViewModel(app: Application) : AndroidViewModel(app) {
             message = buildString {
                 append(if (canceled) "Отменено. Готово: ${ok.get()}" else "Готово: ${ok.get()}")
                 if (skipped.get() > 0) append(", пропущено: ${skipped.get()}")
-                if (noAccess.get() > 0) append(", нет доступа: ${noAccess.get()}")
+                if (noAccess.get() > 0) append(", нет доступа «Все файлы»: ${noAccess.get()}")
                 if (fail.get() > 0) append(", ошибок: ${fail.get()} (${firstError.get() ?: "?"})")
                 if (note != null) append(", $note")
                 append(". Освобождено ${formatSize(saved.get())}")
             }
             load()
             if (opt.trashOriginals) enqueue(Op.TRASH, processed.toList())
+            // MediaStore обновляет размер и дату асинхронно — перечитываем ещё раз, чтобы не показывать старые данные
+            delay(1500)
+            load()
         }
     }
 
