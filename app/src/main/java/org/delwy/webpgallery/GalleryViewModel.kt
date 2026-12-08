@@ -14,35 +14,50 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
+import java.util.Collections
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 
+/** Фото тяжелее этого размера (обычно 30+ Мпикс) обрабатываются по одному, чтобы не упереться в память */
+private const val PARALLEL_MAX_BYTES = 8L * 1024 * 1024
+
+/** Фото или видео */
 data class GalleryImage(
     val id: Long,
     val uri: Uri,
     val name: String,
     val mime: String,
     val size: Long,
-    val dateTaken: Long,
-    val dateModified: Long,
+    val dateTaken: Long,    // мс, может быть 0
+    val dateModified: Long, // секунды
     val relativePath: String,
-    val expires: Long,
-    val duration: Long,
+    val expires: Long,      // секунды; для элементов в корзине — когда удалятся сами
+    val duration: Long,     // мс, только для видео
 ) {
     val isVideo get() = mime.startsWith("video/")
     val canProcess get() = mime == "image/jpeg" || mime == "image/png"
     val canTranscode get() = isVideo && mime != "video/webm"
     val isBig get() = canProcess && size > SIZE_LIMIT
 
+    /** Дата для сортировки: съёмка, а если её нет — время изменения (мс) */
     val date: Long get() = if (dateTaken > 0) dateTaken else dateModified * 1000
 }
 
@@ -108,10 +123,12 @@ class GalleryViewModel(app: Application) : AndroidViewModel(app) {
 
     private enum class Op { TRASH, RESTORE, DELETE }
 
+    /** Все фото и видео (имя осталось с прежних времён) */
     var images by mutableStateOf<List<GalleryImage>>(emptyList()); private set
     var trash by mutableStateOf<List<GalleryImage>>(emptyList()); private set
     var albums by mutableStateOf<List<Album>>(emptyList()); private set
 
+    /** То, что сейчас показано в сетке: галерея, открытый альбом или корзина */
     var current by mutableStateOf<List<GalleryImage>>(emptyList()); private set
     var entries by mutableStateOf<List<Entry>>(emptyList()); private set
 
@@ -127,8 +144,10 @@ class GalleryViewModel(app: Application) : AndroidViewModel(app) {
 
     val showTrash: Boolean get() = tab == NavTab.TRASH
 
+    /** Корзина / восстановление / удаление навсегда — после результата вызываем onSystemResult */
     val request = MutableSharedFlow<IntentSender>(extraBufferCapacity = 1)
 
+    /** Запрос на запись в файлы (очистка EXIF, замена фото на месте) → onCleanResult */
     val cleanRequest = MutableSharedFlow<IntentSender>(extraBufferCapacity = 1)
 
     private var rawImages = emptyList<GalleryImage>()
@@ -139,11 +158,13 @@ class GalleryViewModel(app: Application) : AndroidViewModel(app) {
     @Volatile
     private var cancelFlag = false
 
+    // Системные запросы идут пачками, чтобы не упереться в лимит размера PendingIntent
     private val queue = ArrayDeque<Pair<Op, List<Uri>>>()
     private var inFlight = false
 
     private val cr: ContentResolver get() = getApplication<Application>().contentResolver
 
+    // ---------- Загрузка, обновление и сортировка ----------
 
     private suspend fun reload() {
         val (a, t) = withContext(Dispatchers.IO) { query(false) to query(true) }
@@ -158,13 +179,14 @@ class GalleryViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch { reload() }
     }
 
+    /** «Потяни для обновления» */
     fun refresh() {
         if (refreshing) return
         viewModelScope.launch {
             refreshing = true
             try {
                 reload()
-                delay(400)
+                delay(400) // чтобы индикатор не мигал слишком быстро
             } finally {
                 refreshing = false
             }
@@ -186,6 +208,7 @@ class GalleryViewModel(app: Application) : AndroidViewModel(app) {
         images = sorted(rawImages)
         trash = sorted(rawTrash)
         albums = buildAlbums(rawImages)
+        // если открытый альбом опустел — возвращаемся к списку альбомов
         if (album != null && albums.none { it.path == album }) album = null
         rebuildEntries()
     }
@@ -199,7 +222,8 @@ class GalleryViewModel(app: Application) : AndroidViewModel(app) {
         }
         entries = buildEntries(current, sort != SortMode.SIZE_DESC)
     }
- 
+
+    // ---------- Вкладки и альбомы ----------
 
     fun openTab(t: NavTab) {
         tab = t
@@ -220,6 +244,7 @@ class GalleryViewModel(app: Application) : AndroidViewModel(app) {
         rebuildEntries()
     }
 
+    // ---------- Выбор ----------
 
     fun toggle(id: Long) {
         selected = if (id in selected) selected - id else selected + id
@@ -234,6 +259,8 @@ class GalleryViewModel(app: Application) : AndroidViewModel(app) {
     fun selectAll() { selected = current.map { it.id }.toSet() }
 
     private fun selectedUris(): List<Uri> = current.filter { it.id in selected }.map { it.uri }
+
+    // ---------- Корзина (системные запросы пачками) ----------
 
     private fun enqueue(op: Op, uris: List<Uri>) {
         if (uris.isEmpty()) return
@@ -259,6 +286,7 @@ class GalleryViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    /** Вызывается после ответа пользователя на системный диалог */
     fun onSystemResult(ok: Boolean) {
         inFlight = false
         if (ok) {
@@ -270,6 +298,7 @@ class GalleryViewModel(app: Application) : AndroidViewModel(app) {
         load()
     }
 
+    /** true — в корзину, false — восстановить */
     fun moveSelected(toTrash: Boolean) {
         enqueue(if (toTrash) Op.TRASH else Op.RESTORE, selectedUris())
     }
@@ -278,6 +307,9 @@ class GalleryViewModel(app: Application) : AndroidViewModel(app) {
         enqueue(Op.DELETE, selectedUris())
     }
 
+    // ---------- Запись в файлы: очистка EXIF и замена на месте ----------
+
+    /** Запрашивает разрешение на запись в пачку файлов и ждёт ответа пользователя */
     private suspend fun requestWrite(uris: List<Uri>): Boolean {
         val waiter = CompletableDeferred<Boolean>()
         writeWaiter = waiter
@@ -327,6 +359,13 @@ class GalleryViewModel(app: Application) : AndroidViewModel(app) {
         cancelFlag = true
     }
 
+    /** 2–3 фото одновременно: зависит от числа ядер и доступной памяти */
+    private fun parallelWorkers(): Int {
+        val cores = Runtime.getRuntime().availableProcessors()
+        val heapMb = Runtime.getRuntime().maxMemory() / 1_048_576
+        return if (cores >= 6 && heapMb >= 400) 3 else 2
+    }
+
     /**
      * all = true — все JPEG/PNG в галерее (и видео, если vopt.include),
      * иначе только выбранные фото и видео.
@@ -346,18 +385,21 @@ class GalleryViewModel(app: Application) : AndroidViewModel(app) {
             return
         }
         cancelFlag = false
-        progress = 0 to list.size
+        val total = list.size
+        progress = 0 to total
         subProgress = 0f
         val app = getApplication<Application>()
         viewModelScope.launch {
-            var saved = 0L
-            var ok = 0
-            var skipped = 0
-            var noAccess = 0
-            var fail = 0
+            val saved = AtomicLong(0)
+            val ok = AtomicInteger(0)
+            val skipped = AtomicInteger(0)
+            val noAccess = AtomicInteger(0)
+            val fail = AtomicInteger(0)
+            val done = AtomicInteger(0)
+            val firstError = AtomicReference<String?>(null)
+            val processed = Collections.synchronizedList(mutableListOf<Uri>())
+            val retry = Collections.synchronizedList(mutableListOf<GalleryImage>())
             var canceled = false
-            var firstError: String? = null
-            val processed = mutableListOf<Uri>()
 
             // Фото вне DCIM/Pictures заменяем на месте (рядом с оригиналом новый файл не создать).
             // Только если оригиналы всё равно должны уйти; иначе — копия в Pictures/WebP Gallery.
@@ -369,52 +411,112 @@ class GalleryViewModel(app: Application) : AndroidViewModel(app) {
                 granted += chunk.map { it.id }
             }
 
-            for ((idx, img) in list.withIndex()) {
-                if (cancelFlag) { canceled = true; break }
-                progress = idx to list.size
-                subProgress = 0f
-                if (img.id in inPlaceIds && img.id !in granted) {
-                    noAccess++
-                    continue
+            fun bump() {
+                val d = done.incrementAndGet()
+                progress = minOf(d, total - 1) to total
+            }
+
+            fun onError(e: Throwable) {
+                fail.incrementAndGet()
+                firstError.compareAndSet(null, e.message ?: e.javaClass.simpleName)
+            }
+
+            suspend fun processPhoto(img: GalleryImage, retryOnOom: Boolean) {
+                if (cancelFlag) return
+                val inPlaceItem = img.id in inPlaceIds
+                if (inPlaceItem && img.id !in granted) {
+                    noAccess.incrementAndGet()
+                    bump()
+                    return
                 }
                 try {
                     val r = withContext(Dispatchers.IO) {
-                        when {
-                            img.isVideo ->
-                                VideoTranscoder.process(app, img, vopt, { subProgress = it }, { cancelFlag })
-                            img.id in inPlaceIds -> ImageProcessor.processInPlace(cr, img, opt)
-                            else -> ImageProcessor.process(cr, img, opt)
-                        }
+                        if (inPlaceItem) ImageProcessor.processInPlace(cr, img, opt)
+                        else ImageProcessor.process(cr, img, opt)
                     }
                     if (r.skipped) {
-                        skipped++
+                        skipped.incrementAndGet()
                     } else {
-                        saved += r.before - r.after
-                        ok++
+                        saved.addAndGet(r.before - r.after)
+                        ok.incrementAndGet()
                         // замена на месте: сам файл уже и есть результат, в корзину его не нужно
-                        if (img.id !in inPlaceIds) processed += img.uri
+                        if (!inPlaceItem) processed.add(img.uri)
                     }
-                } catch (e: TranscodeCanceled) {
-                    canceled = true
-                    break
+                    bump()
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: OutOfMemoryError) {
+                    if (retryOnOom) {
+                        retry.add(img) // не хватило памяти при параллельной работе — повторим по одному
+                    } else {
+                        onError(IllegalStateException("не хватило памяти"))
+                        bump()
+                    }
                 } catch (e: Throwable) {
-                    fail++
-                    if (firstError == null) firstError = e.message ?: e.javaClass.simpleName
+                    onError(e)
+                    bump()
                 }
             }
+
+            // 1. Обычные фото — по 2–3 одновременно
+            val small = imgs.filter { it.size <= PARALLEL_MAX_BYTES }
+            val large = imgs.filter { it.size > PARALLEL_MAX_BYTES }
+            if (small.isNotEmpty()) {
+                val parallel = small.size >= 2
+                val sem = Semaphore(if (parallel) parallelWorkers() else 1)
+                coroutineScope {
+                    small.map { img ->
+                        async { sem.withPermit { processPhoto(img, retryOnOom = parallel) } }
+                    }.awaitAll()
+                }
+            }
+            // 2. Тяжёлые фото и те, что не поместились в память, — по одному
+            for (img in large + retry.toList()) {
+                processPhoto(img, retryOnOom = false)
+            }
+            canceled = cancelFlag
+
+            // 3. Видео — строго по одному (VP9 и так занимает все ядра)
+            if (!canceled) {
+                for ((i, img) in vids.withIndex()) {
+                    if (cancelFlag) { canceled = true; break }
+                    progress = minOf(imgs.size + i, total - 1) to total
+                    subProgress = 0f
+                    try {
+                        val r = withContext(Dispatchers.IO) {
+                            VideoTranscoder.process(app, img, vopt, { subProgress = it }, { cancelFlag })
+                        }
+                        if (r.skipped) {
+                            skipped.incrementAndGet()
+                        } else {
+                            saved.addAndGet(r.before - r.after)
+                            ok.incrementAndGet()
+                            processed.add(img.uri)
+                        }
+                    } catch (e: TranscodeCanceled) {
+                        canceled = true
+                        break
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Throwable) {
+                        onError(e)
+                    }
+                }
+            }
+
             progress = null
             subProgress = 0f
             selected = emptySet()
             message = buildString {
-                append(if (canceled) "Отменено. Готово: $ok" else "Готово: $ok")
-                if (skipped > 0) append(", пропущено: $skipped")
-                if (noAccess > 0) append(", нет доступа: $noAccess")
-                if (fail > 0) append(", ошибок: $fail (${firstError ?: "?"})")
+                append(if (canceled) "Отменено. Готово: ${ok.get()}" else "Готово: ${ok.get()}")
+                if (skipped.get() > 0) append(", пропущено: ${skipped.get()}")
+                if (noAccess.get() > 0) append(", нет доступа: ${noAccess.get()}")
+                if (fail.get() > 0) append(", ошибок: ${fail.get()} (${firstError.get() ?: "?"})")
                 if (note != null) append(", $note")
-                append(". Освобождено ${formatSize(saved)}")
+                append(". Освобождено ${formatSize(saved.get())}")
             }
             load()
-            if (opt.trashOriginals) enqueue(Op.TRASH, processed)
+            if (opt.trashOriginals) enqueue(Op.TRASH, processed.toList())
         }
     }
 
