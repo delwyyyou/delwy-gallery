@@ -12,6 +12,11 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import android.content.Context
+import android.media.MediaScannerConnection
+import android.content.ContentUris
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 const val SIZE_LIMIT = 300L * 1024
 
@@ -86,17 +91,74 @@ object ImageProcessor {
         return Result(bytes.size.toLong(), data.size.toLong())
     }
 
-    /**
-     * Замена файла на месте — в его собственной папке (вне DCIM/Pictures новый файл через
-     * MediaStore не создать). Нужен предварительный createWriteRequest на этот URI.
+        /**
+     * Сжатие рядом с оригиналом (фото вне DCIM/Pictures). Нужен доступ «Все файлы».
+     * Оригинал не трогает: его отправит в корзину GalleryViewModel.
      */
-    fun processInPlace(cr: ContentResolver, img: GalleryImage, opt: Options): Result {
-        val bytes = cr.openInputStream(img.uri)!!.use { it.readBytes() }
+    fun processBesideOriginal(ctx: Context, img: GalleryImage, opt: Options): Result {
+        val cr = ctx.contentResolver
+        val src = File(pathOf(cr, img.uri) ?: error("нет пути к файлу"))
+        val bytes = src.readBytes()
         val isPng = img.mime == "image/png"
-        val base = img.name.substringBeforeLast('.')
-        var ext = img.name.substringAfterLast('.', if (isPng) "png" else "jpg")
+        val base = src.nameWithoutExtension
+        var ext = src.extension.ifEmpty { if (isPng) "png" else "jpg" }
         var outMime = img.mime
         var data: ByteArray? = null
+
+        if (bytes.size > SIZE_LIMIT) {
+            val webp = toWebp(cr, img.uri, isPng, opt)
+            if (webp.size < bytes.size) {
+                data = webp
+                ext = "webp"
+                outMime = "image/webp"
+            }
+        }
+        if (data == null) data = stripMetadata(cr, img.uri, img.mime, bytes)
+        if (outMime == img.mime && data.size == bytes.size) {
+            return Result(bytes.size.toLong(), bytes.size.toLong(), skipped = true)
+        }
+
+        // Имя не должно совпасть с оригиналом (он ещё существует), поэтому при конфликте — (1), (2)…
+        var dst = File(src.parentFile, "$base.$ext")
+        var n = 1
+        while (dst.exists()) {
+            dst = File(src.parentFile, "$base ($n).$ext")
+            n++
+        }
+        dst.writeBytes(data)
+        dst.setLastModified(img.dateModified * 1000)
+        scanFile(ctx, dst, outMime)
+        uriForPath(cr, dst.absolutePath, outMime)?.let { restoreDates(cr, it, img.date, img.dateModified) }
+        return Result(bytes.size.toLong(), data.size.toLong())
+    }
+
+    private fun pathOf(cr: ContentResolver, uri: Uri): String? {
+        cr.query(uri, arrayOf(MediaStore.MediaColumns.DATA), null, null, null)?.use { c ->
+            if (c.moveToFirst()) return c.getString(0)
+        }
+        return null
+    }
+
+    /** Заставляет MediaStore сразу проиндексировать новый файл */
+    private fun scanFile(ctx: Context, f: File, mime: String) {
+        val latch = CountDownLatch(1)
+        MediaScannerConnection.scanFile(ctx, arrayOf(f.absolutePath), arrayOf(mime)) { _, _ ->
+            latch.countDown()
+        }
+        latch.await(5, TimeUnit.SECONDS)
+    }
+
+    private fun uriForPath(cr: ContentResolver, path: String, mime: String): Uri? {
+        val coll = MediaStore.Files.getContentUri(MediaStore.VOLUME_EXTERNAL)
+        cr.query(coll, arrayOf(MediaStore.MediaColumns._ID), "${MediaStore.MediaColumns.DATA}=?", arrayOf(path), null)
+            ?.use { c ->
+                if (c.moveToFirst()) {
+                    val base = MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL)
+                    return ContentUris.withAppendedId(base, c.getLong(0))
+                }
+            }
+        return null
+    }
 
         if (bytes.size > SIZE_LIMIT) {
             val webp = toWebp(cr, img.uri, isPng, opt)
