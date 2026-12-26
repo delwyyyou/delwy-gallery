@@ -10,6 +10,10 @@ import android.media.MediaScannerConnection
 import android.net.Uri
 import android.provider.MediaStore
 import androidx.exifinterface.media.ExifInterface
+import com.awxkee.jxlcoder.JxlChannelsConfiguration
+import com.awxkee.jxlcoder.JxlCoder
+import com.awxkee.jxlcoder.JxlCompressionOption
+import com.awxkee.jxlcoder.JxlEffort
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -20,10 +24,18 @@ import java.util.concurrent.TimeUnit
 
 const val SIZE_LIMIT = 300L * 1024
 
+enum class OutFormat(val ext: String, val mime: String) {
+    WEBP("webp", "image/webp"),
+    JXL("jxl", "image/jxl"),
+}
+
 data class Options(
     val quality: Int = 80,
     val pngLossless: Boolean = false,
     val trashOriginals: Boolean = true,
+    val format: OutFormat = OutFormat.WEBP,
+    /** Только для JXL: JPEG пакуется обратимо, без перекодирования пикселей */
+    val jxlJpegLossless: Boolean = true,
 )
 
 data class Result(val before: Long, val after: Long, val skipped: Boolean = false)
@@ -46,11 +58,10 @@ object ImageProcessor {
         var outMime = img.mime
 
         if (bytes.size > SIZE_LIMIT) {
-            val webp = toWebp(cr, img.uri, isPng, opt)
-            if (webp.size < bytes.size) {
-                data = webp
-                ext = "webp"
-                outMime = "image/webp"
+            convert(cr, img, bytes, opt)?.let {
+                data = it.data
+                ext = it.ext
+                outMime = it.mime
             }
         }
         val out: ByteArray = data ?: stripMetadata(cr, img.uri, img.mime, bytes)
@@ -100,11 +111,10 @@ object ImageProcessor {
 
         var data: ByteArray? = null
         if (bytes.size > SIZE_LIMIT) {
-            val webp = toWebp(cr, img.uri, isPng, opt)
-            if (webp.size < bytes.size) {
-                data = webp
-                ext = "webp"
-                outMime = "image/webp"
+            convert(cr, img, bytes, opt)?.let {
+                data = it.data
+                ext = it.ext
+                outMime = it.mime
             }
         }
         val out: ByteArray = data ?: stripMetadata(cr, img.uri, img.mime, bytes)
@@ -205,6 +215,52 @@ object ImageProcessor {
             "image/webp" -> stripWebp(bytes)
             else -> stripJpeg(cr, uri, bytes)
         }
+
+    // ---------- Конвертация (WebP / JPEG XL) ----------
+
+    private class Converted(val data: ByteArray, val ext: String, val mime: String)
+
+    /** null — формат не дал выигрыша (или не удалось), тогда файл остаётся прежним */
+    private fun convert(cr: ContentResolver, img: GalleryImage, bytes: ByteArray, opt: Options): Converted? {
+        val isPng = img.mime == "image/png"
+        val data = when (opt.format) {
+            OutFormat.WEBP -> toWebp(cr, img.uri, isPng, opt)
+            OutFormat.JXL -> toJxl(cr, img, bytes, isPng, opt) ?: return null
+        }
+        return if (data.size < bytes.size) Converted(data, opt.format.ext, opt.format.mime) else null
+    }
+
+    // ---------- JPEG XL ----------
+
+    private fun toJxl(cr: ContentResolver, img: GalleryImage, bytes: ByteArray, isPng: Boolean, opt: Options): ByteArray? {
+        if (!isPng && opt.jxlJpegLossless) {
+            // Обратимый транскод: пиксели не перекодируются. Метаданные убираем заранее,
+            // иначе libjxl унесёт EXIF/XMP внутрь .jxl. Экзотические JPEG кодер может не принять.
+            return try {
+                JxlCoder.Convenience.construct(stripMetadata(cr, img.uri, img.mime, bytes))
+            } catch (e: Exception) {
+                null
+            }
+        }
+        var bmp = decode(cr, img.uri)
+        try {
+            if (bmp.config != Bitmap.Config.ARGB_8888) {
+                val copy = bmp.copy(Bitmap.Config.ARGB_8888, false) ?: error("не удалось преобразовать кадр")
+                bmp.recycle()
+                bmp = copy
+            }
+            val lossless = isPng && opt.pngLossless
+            return JxlCoder.encode(
+                bmp,
+                channelsConfiguration = if (isPng) JxlChannelsConfiguration.RGBA else JxlChannelsConfiguration.RGB,
+                compressionOption = if (lossless) JxlCompressionOption.LOSSLESS else JxlCompressionOption.LOSSY,
+                effort = JxlEffort.HARE, // 5 из 10: быстрее на телефоне, выигрыш старших уровней невелик
+                quality = if (lossless) 100 else opt.quality,
+            )
+        } finally {
+            bmp.recycle()
+        }
+    }
 
     // ---------- WebP ----------
 
