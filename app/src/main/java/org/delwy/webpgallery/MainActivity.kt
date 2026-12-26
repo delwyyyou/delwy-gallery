@@ -4,9 +4,12 @@ package org.delwy.webpgallery
 
 import android.Manifest
 import android.app.Activity
+import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
 import android.view.TextureView
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
@@ -131,7 +134,10 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         Coil.setImageLoader(
             ImageLoader.Builder(this)
-                .components { add(VideoFrameDecoder.Factory()) }
+                .components {
+                    add(VideoFrameDecoder.Factory())
+                    add(JxlCoilDecoder.Factory())
+                }
                 .build()
         )
         enableEdgeToEdge()
@@ -261,6 +267,16 @@ fun GalleryApp(vm: GalleryViewModel = viewModel()) {
     }
     LaunchedEffect(Unit) {
         vm.cleanRequest.collect { cleanLauncher.launch(IntentSenderRequest.Builder(it).build()) }
+    }
+    LaunchedEffect(Unit) {
+        vm.allFilesRequest.collect {
+            val pkg = Uri.parse("package:${context.packageName}")
+            runCatching {
+                context.startActivity(Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION, pkg))
+            }.onFailure {
+                runCatching { context.startActivity(Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION)) }
+            }
+        }
     }
     LaunchedEffect(vm.message) {
         vm.message?.let { snackbar.showSnackbar(it); vm.message = null }
@@ -422,6 +438,8 @@ fun GalleryApp(vm: GalleryViewModel = viewModel()) {
         var includeVideos by remember { mutableStateOf(false) }
         var vQuality by remember { mutableIntStateOf(1) }
         var vSide by remember { mutableIntStateOf(0) }
+        var format by remember { mutableIntStateOf(0) } // 0 — WebP, 1 — JPEG XL
+        var jxlJpeg by remember { mutableStateOf(true) }
 
         val allImages = vm.images.filter { it.canProcess }
         val allVideos = vm.images.filter { it.canTranscode }
@@ -444,9 +462,27 @@ fun GalleryApp(vm: GalleryViewModel = viewModel()) {
                         )
                     }
                     if (photosOn) {
-                        Text("Качество WebP: ${quality.toInt()}")
-                        Slider(value = quality, onValueChange = { quality = it }, valueRange = 50f..100f)
+                        Text("Формат", style = MaterialTheme.typography.labelLarge)
+                        Segmented(listOf("WebP", "JPEG XL"), format) { format = it }
+                        Spacer(Modifier.height(8.dp))
+                        val jxl = format == 1
+                        if (jxl) {
+                            SwitchRow("JPEG → JXL без потерь (транскод)", jxlJpeg) { jxlJpeg = it }
+                        }
+                        // ползунок нужен, пока что-то жмётся с потерями
+                        if (!(jxl && jxlJpeg && lossless)) {
+                            Text("Качество ${if (jxl) "JXL" else "WebP"}: ${quality.toInt()}")
+                            Slider(value = quality, onValueChange = { quality = it }, valueRange = 50f..100f)
+                        }
                         SwitchRow("PNG без потерь (lossless)", lossless) { lossless = it }
+                        if (jxl) {
+                            Text(
+                                "JPEG XL открывают не все приложения: системная галерея и мессенджеры " +
+                                    "чаще всего его не покажут. Здесь он отображается.",
+                                style = MaterialTheme.typography.bodySmall,
+                                modifier = Modifier.padding(top = 4.dp),
+                            )
+                        }
                     }
                     if (optimizeAll && allVideos.isNotEmpty()) {
                         SwitchRow(
@@ -484,7 +520,10 @@ fun GalleryApp(vm: GalleryViewModel = viewModel()) {
                 TextButton(onClick = {
                     showOptions = false
                     vm.run(
-                        Options(quality.toInt(), lossless, trashOrig),
+                        Options(
+                            quality.toInt(), lossless, trashOrig,
+                            if (format == 1) OutFormat.JXL else OutFormat.WEBP, jxlJpeg,
+                        ),
                         VideoOptions(vQuality, listOf(0, 1080, 720)[vSide], includeVideos),
                         all = optimizeAll,
                     )
@@ -1172,7 +1211,7 @@ fun InfoPanel(img: GalleryImage, vm: GalleryViewModel) {
                 }
             }
 
-            if (!img.isVideo) {
+            if (img.mime in CLEANABLE) {
                 Button(
                     onClick = { vm.requestClean(img) },
                     modifier = Modifier.fillMaxWidth().padding(top = 12.dp),
@@ -1181,6 +1220,9 @@ fun InfoPanel(img: GalleryImage, vm: GalleryViewModel) {
         }
     }
 }
+
+/** Форматы, в которых ImageProcessor.stripMetadata умеет чистить метаданные без порчи файла */
+private val CLEANABLE = setOf("image/jpeg", "image/png", "image/webp")
 
 @Composable
 fun InfoRow(label: String, value: String) {
